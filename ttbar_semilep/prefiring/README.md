@@ -90,13 +90,19 @@ apply them to MC only. `Up` = more pre-firing (a lower weight).
   (top: mean ratio 0.998 +- 0.002, width ratio 1.005; W: 1.002 +- 0.007, 1.03). Nominal: JMS = JMR = 1; variations
   stored for the fit: JMS x 1.01 / 0.99, and JMR +10 % with the gen groomed mass (msd_gen + 1.1 (msd - msd_gen);
   stochastic where unmatched).
-- AK4: pT smeared the same way; the b-tag stage (pT > 40, ...) and the b-tag weights recomputed on the smeared pT
-  (the 10 stored jets, from 20 GeV).
-- MET: not re-corrected for the jet smearing (only the MET > 20 cut uses it).
+- AK4: pT smeared the same way; the b-tag stage (pT > 40, ...), the b-tag efficiency maps (numerator and
+  denominator) and the b-tag weights all recomputed on the smeared pT (the 10 stored jets, from 20 GeV).
 - JER up / down: the same chain with s up / down (probe and AK4 together), as extra flags / columns for the rows that
   pass either way.
 - Checks: in MC, pT / pT_gen of matched jets gets the width ratio s after smearing; data / MC of probe pT and mSD;
   the change of the MC yields against the unsmeared build (expected: a few % in the 300-400 GeV bin).
+- Reviewed by RINO-train 2026-11-30: go on this plan.
+
+Known approximations:
+- MET is not re-corrected for the JER smearing (no Type-1 propagation): only the loose MET > 20 cut uses it.
+- `n_ak8` (the `an` cross-check's extra-AK8 veto) counts the other AK8 jets unsmeared.
+- Only the 10 leading AK4 jets (unsmeared pT > 20) are stored; a jet just below 20 GeV cannot be smeared above 40.
+- The soft-drop mass has no POG 2016 UL JMS / JMR; nominal 1, variations from the in-situ check.
 
 ## UAF after the production
 ```bash
