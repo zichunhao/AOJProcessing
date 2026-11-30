@@ -9,6 +9,13 @@ The 10–15 GB intermediate NanoAOD stays on worker scratch and is never stored.
 Jobs are **idempotent**: a chunk whose `.h5` already exists on the store is
 skipped, so re-running after evictions/failures only does the missing work.
 
+
+**Public inputs only (the user's rule, 2026-11-30: "all files and correction files need to be public").** Event files
+only from eospublic Open Data records; corrections from Open Data record 12508, luminosity 1059, golden JSON 14220,
+conditions 1818 / 1819. New productions read the global tag from the public SQLite
+(`process.GlobalTag.connect = cms.string("sqlite_file:/cvmfs/cms-opendata-conddb.cern.ch/<global tag>.db")`). List
+every input in `ttbar_semilep/prefiring/README.md` ("Provenance (public inputs)").
+
 ## Design (why it survives a killed session)
 - HTCondor owns the jobs, not a shell/tmux — they keep running and auto-restart
   on eviction.

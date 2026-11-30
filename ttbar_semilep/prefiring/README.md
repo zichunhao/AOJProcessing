@@ -116,6 +116,10 @@ Known approximations:
 - The soft-drop mass has no POG 2016 UL JMS / JMR; nominal 1, variations from the in-situ check.
 
 ## Provenance (public inputs)
+**Rule (the user, 2026-11-30): "all files and correction files need to be public".** Every input must have a public
+CERN Open Data record (event files only from eospublic; corrections record 12508; luminosity 1059; golden JSON 14220;
+conditions 1818 / 1819). Before adding any new input, check that and list it here.
+
 Every input of the SF samples, the SF inputs and the fine-tuning sets is public CMS Open Data or public software
 (checked 2026-11-30; copies of the small inputs with checksums in
 `/ceph/cms/store/user/zichun/parcel/AOJ/opendata_inputs/`).
@@ -148,8 +152,9 @@ Notes:
   TTToSemiLeptonic PFNano file of the tests, which is a test input only.
 - **Conditions.** The PFNano configs use exactly the global tags of records 1818 / 1819. In the Condor jobs CMSSW reads
   them through Frontier (its default configuration, via the site's squid), not from the public SQLite copies; same
-  tags. For a job that should read only public files: `process.GlobalTag.connect =
-  cms.string("sqlite_file:/cvmfs/cms-opendata-conddb.cern.ch/<global tag>.db")` (the Open Data containers do this).
+  tags, identical values; v4 stays so. **Every future CMSSW production sets** `process.GlobalTag.connect =
+  cms.string("sqlite_file:/cvmfs/cms-opendata-conddb.cern.ch/<global tag>.db")` (as the Open Data containers do), so
+  that the access path is public too.
 - **POG corrections.** The GitLab repository cms-nanoAOD/jsonpog-integration is not public (its files redirect to the
   CERN sign-in); the public release is record 12508. The cvmfs copy
   (`/cvmfs/cms.cern.ch/rsync/cms-nanoAOD/jsonpog-integration/POG/`, used for `sf_inputs_20261120_iso30_met20`) holds
