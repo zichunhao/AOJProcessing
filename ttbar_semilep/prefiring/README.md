@@ -84,7 +84,8 @@ equal to a pre-JER build of the same samples; on the 2016 smoke chunk the matche
 variation on random rows with scalar code.
 
 ### The plan
-- Corrections (`/cvmfs/cms.cern.ch/rsync/cms-nanoAOD/jsonpog-integration/POG/JME/2016postVFP_UL/`):
+- Corrections: CERN Open Data record 12508 (`jsonpog-integration-2016post.tar`, `POG/JME/2016postVFP_UL/`; the
+  cvmfs jsonpog-integration copy has the same values, see Provenance):
   `jet_jerc.json.gz` `Summer20UL16_JRV3_MC_PtResolution_AK4PFchs` (JetEta, JetPt, Rho) and
   `Summer20UL16_JRV3_MC_ScaleFactor_AK4PFchs` (JetEta, nom / up / down) for the AK4 jets; `fatJet_jerc.json.gz`
   `Summer20UL16_JRV3_MC_PtResolution_AK8PFPuppi` and `..._ScaleFactor_AK8PFPuppi` for the probe.
@@ -113,6 +114,49 @@ Known approximations:
 - `n_ak8` (the `an` cross-check's extra-AK8 veto) counts the other AK8 jets unsmeared.
 - Only the 10 leading AK4 jets (unsmeared pT > 20) are stored; a jet just below 20 GeV cannot be smeared above 40.
 - The soft-drop mass has no POG 2016 UL JMS / JMR; nominal 1, variations from the in-situ check.
+
+## Provenance (public inputs)
+Every input of the SF samples, the SF inputs and the fine-tuning sets is public CMS Open Data or public software
+(checked 2026-11-30; copies of the small inputs with checksums in
+`/ceph/cms/store/user/zichun/parcel/AOJ/opendata_inputs/`).
+
+| input | public location | used by |
+|---|---|---|
+| Data MINIAOD: SingleMuon, SingleElectron 2016G/H (UL2016_MiniAODv2) | Open Data records 30513, 30546, 30512, 30545; files on `root://eospublic.cern.ch//eos/opendata/cms/` (`file_lists/`) | SF samples |
+| Data MINIAOD: JetHT 2016G/H | Open Data (eospublic, `file_lists/2016G.txt`, `2016H.txt`) | AOJ pretraining shards |
+| MC MINIAODSIM (RunIISummer20UL16MiniAODv2) | the Open Data record of each label in `ttbar_semilep/samples.py`; files on eospublic | SF samples (v3, v4), fine-tuning sets (TTToHadronic, TTToSemiLeptonic, QCD_Pt*) |
+| Golden JSON `Cert_271036-284044_13TeV_Legacy2016_Collisions16_JSON.txt` | record 14220 (identical to the repo copy) | data selection |
+| Luminosity per lumi section `pp_2016lumibyls.csv` | record 1059 | L of the SF inputs |
+| Conditions: global tags `106X_dataRun2_v37`, `106X_mcRun2_asymptotic_v17` | records 1818 (data), 1819 (MC): SQLite on eospublic and `/cvmfs/cms-opendata-conddb.cern.ch/` | Stage-1 PFNano |
+| POG corrections (MUO, EGM, BTV, LUM, JME, correctionlib JSON) | record 12508, `jsonpog-integration-2016post.tar` | `make_sf_inputs.py` |
+| Cross sections | Open Data record values and the published calculations named in `samples.py` (`xsec_ref`) | normalisation |
+| Software | CMSSW_10_6_30 and LCG_105a on public cvmfs (`cms.cern.ch`, `sft.cern.ch`); PFNano (github.com/cms-jet/PFNano); correctionlib (PyPI) | everything |
+
+Notes:
+- **File lists.** All 32,349 entries of `file_lists/` are eospublic Open Data paths. In the git history, 17 lists (QCD
+  MuEnriched x7, single-top tW x2, W(lnu)+jets HT x8) held CMS-grid paths (`root://cmsxrootd.fnal.gov//store/mc/...`)
+  until 00f08f6 (2026-10-26), which replaced them by the same files of the public records (each one checked to be in
+  its record). Those lists fed only the earlier productions `<store>/ttbar/` (the 'an' preset) and
+  `<store>/ttbar_skim/` (v2), which are R&D: neither is an input of the SF inputs or of the fine-tuning sets.
+  `ttbar/` is read only by `check_sf_inputs.py`'s cross-check of the `an` flag (it compares event lists and copies
+  nothing), and by `eval_events_TT.h5`, whose overlap `check_finetune_set.py` reports (not used as a veto);
+  `ttbar_skim/` only by the R&D scripts in `rnd/` and the statistics estimate in `finetune/PLAN.md`. The lists of the
+  fine-tuning samples (TTToHadronic, TTToSemiLeptonic, QCD_Pt300...3200) and of all data were eospublic in every
+  commit (for example the fine-tuning QCD_Pt2400 holds 1 of the 76 files: the one that was on eospublic then).
+- **R&D v1 / v2 of `ttbar_semilep/README.md`** ("UL16 NanoAODv9 subsets read from FNAL", `rnd/make_jobs.py`,
+  `rnd/run_jobs.sh`): selection development only. No production, SF input or fine-tuning set reads them; nor the 2018
+  TTToSemiLeptonic PFNano file of the tests, which is a test input only.
+- **Conditions.** The PFNano configs use exactly the global tags of records 1818 / 1819. In the Condor jobs CMSSW reads
+  them through Frontier (its default configuration, via the site's squid), not from the public SQLite copies; same
+  tags. For a job that should read only public files: `process.GlobalTag.connect =
+  cms.string("sqlite_file:/cvmfs/cms-opendata-conddb.cern.ch/<global tag>.db")` (the Open Data containers do this).
+- **POG corrections.** The GitLab repository cms-nanoAOD/jsonpog-integration is not public (its files redirect to the
+  CERN sign-in); the public release is record 12508. The cvmfs copy
+  (`/cvmfs/cms.cern.ch/rsync/cms-nanoAOD/jsonpog-integration/POG/`, used for `sf_inputs_20261120_iso30_met20`) holds
+  the same values for every correction used: the MUO, EGM, BTV and LUM files are byte-identical (decompressed), and
+  the JME JRV3 resolution and scale factors evaluate identically on a dense (eta, pT, rho) grid (the JSON differs in
+  version, descriptions and formula encoding). Since this commit `make_sf_inputs.py` reads record 12508's copy by
+  default (`--pog`); a rebuild gives identical outputs (tested).
 
 ## UAF after the production
 ```bash

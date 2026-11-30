@@ -94,7 +94,10 @@ NOMINAL_PRODUCT = ["w_norm", "sf_pu", "sf_lep_id", "sf_lep_iso", "sf_lep_reco", 
 AOJ_PT = 300.0                                   # AOJ jet: pT > 300 GeV
 PRESETS_OK = ("skim", "skim250")                 # skim250 = skim with MC probes stored from 250 GeV
 L1PF = (("sf_l1pf", "l1pf_nom"), ("sf_l1pf_up", "l1pf_up"), ("sf_l1pf_down", "l1pf_dn"))
-POG = "/cvmfs/cms.cern.ch/rsync/cms-nanoAOD/jsonpog-integration/POG/"
+# the POG corrections (correctionlib JSON) as released publicly: CERN Open Data record 12508
+# (jsonpog-integration-2016post.tar, unpacked); the cvmfs jsonpog-integration copy holds the same values for every
+# correction used here (--pog to read another copy)
+POG = "/ceph/cms/store/user/zichun/parcel/AOJ/opendata_inputs/record_12508_corrections/POG/"
 ERA = "2016postVFP"
 CUTS = ts.DEFAULT_CUTS                           # dphi / btag / tau32 are the same in the skim preset
 BTAG_WP = ts.ERAS[ERA]["btag_wp"][CUTS["b_wp"]]
@@ -114,6 +117,16 @@ W_JER = ["sf_btag_jer_up", "sf_btag_jer_down"]
 JMS_VAR, JMR_VAR, MSD_REL_RES = 0.01, 0.10, 0.10   # soft-drop mass: scale +-1 %, resolution +10 % (no POG 2016 UL)
 
 _CORR = {}
+
+
+def set_pog(path):
+    """Read the corrections from `path` (a POG/ directory) instead of the default; before the first corr()."""
+    global POG
+    if path:
+        POG = os.path.join(path, "")
+    if not os.path.isdir(POG):
+        sys.exit("POG correction directory %s missing: unpack CERN Open Data record 12508 "
+                 "(root://eospublic.cern.ch//eos/opendata/cms/corrections/jsonpog-integration-2016post.tar)" % POG)
 
 
 def corr():
@@ -493,8 +506,10 @@ def main(argv=None):
     ap.add_argument("--labels", nargs="*", default=None, help="only these samples (tests; data needed for L)")
     ap.add_argument("--jer", choices=["on", "off"], default="on",
                     help="JER smearing of the MC jets (needs format-4 MC: rho and gen-jet matches); off = unsmeared")
+    ap.add_argument("--pog", default=None, help="POG correction directory (default: the Open Data record 12508 copy, %s)" % POG)
     ap.add_argument("--workers", type=int, default=32)
     a = ap.parse_args(argv)
+    set_pog(a.pog)
     S = dict(pt_max=a.pt_max, msd=tuple(a.msd_range))
     if glob.glob(os.path.join(a.outdir, "*.h5")):
         sys.exit("%s already has outputs: use a new --outdir" % a.outdir)
@@ -569,7 +584,7 @@ def main(argv=None):
     if a.el_trig_sf:
         el_trig = json.load(open(a.el_trig_sf))
         json.dump(el_trig, open(os.path.join(a.outdir, "el_trig_sf.json"), "w"), indent=1)
-    summary = dict(src=a.src, data_src=a.data_src or a.src, selection=S, nominal=NOMINAL, el_trig_sf=bool(el_trig), jer=a.jer, sel_columns=SEL_COLS, weight_columns=wcols,
+    summary = dict(src=a.src, data_src=a.data_src or a.src, pog=POG, selection=S, nominal=NOMINAL, el_trig_sf=bool(el_trig), jer=a.jer, sel_columns=SEL_COLS, weight_columns=wcols,
                    nominal_weight=NOMINAL_PRODUCT, lumi=L, lumi_fb=lumi_fb, skim_cuts=cuts0, samples={})
     for l in want:
         s = smp.SAMPLES[l]
@@ -577,7 +592,7 @@ def main(argv=None):
                      src=src[l], files=json.dumps([os.path.basename(p) for p in files[l]]), selection=json.dumps(S),
                      input_format=formats[l][0],
                      nominal=NOMINAL, nominal_weight=",".join(NOMINAL_PRODUCT), lumi_fb=lumi_fb,
-                     skim_cuts=json.dumps(cuts0), btag_wp=BTAG_WP, jer=a.jer)
+                     skim_cuts=json.dumps(cuts0), btag_wp=BTAG_WP, jer=a.jer, pog=POG)
         if smp.is_mc(l):
             attrs.update(xsec_pb=s["xsec_pb"], xsec_ref=s["xsec_ref"], sum_genweight=sumw[l])
         cols = dict(ttbar_tag=info[files[l][0]]["tag"], ak4=info[files[l][0]]["ak4"], sel=SEL_COLS, weights=wcols,
