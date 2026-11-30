@@ -2,7 +2,7 @@
 """Data / MC yields and the merged-top fraction of the per-sample SF inputs (make_sf_inputs.py), per channel,
 level (btag, tau32) and probe-pT bin.
 
-    bash ttbar_semilep/py3env.sh finetune/sf_yields.py OUTDIR [--sel iso30_met20] [--json out.json]
+    bash ttbar_semilep/py3env.sh finetune/sf_yields.py OUTDIR [--sel iso30_met20] [--json out.json] [--compare OTHER]
 
 MC: the nominal weight (`weight`), and for comparison w_norm only and the nominal x w_toppt; merged-top fraction
 = MC weight with label 1 (truth category t) / all MC weight; MC composition by process group (nominal weight).
@@ -38,7 +38,11 @@ def load(outdir, sel):
             fl = f["sel"][:].astype(bool)
             m = fl[:, sc.index(sel)]
             W = f["weights"][:][m].astype(np.float64)
-            rows[label] = dict(ch=f["ttbar_tag"][:, tc.index("channel")][m], pt=f["jet_kinematics"][:, 0][m],
+            # the probe pT of the selection (JER builds: the smeared nominal pT)
+            pt = f["jer"][:, f["jer"].attrs["columns"].split(",").index("pt_nom")] if "jer" in f else f["jet_kinematics"][:, 0]
+            lep_eta = np.where(f["ttbar_tag"][:, tc.index("channel")] == 2, f["ttbar_tag"][:, tc.index("lep_sc_eta")],
+                               f["ttbar_tag"][:, tc.index("lep_eta")])
+            rows[label] = dict(ch=f["ttbar_tag"][:, tc.index("channel")][m], pt=pt[m], lep_aeta=np.abs(lep_eta[m]),
                                btag=fl[m, sc.index("btag")], tau32=fl[m, sc.index("tau32")],
                                w=f["weight"][:][m].astype(np.float64), w_norm=W[:, wc.index("w_norm")],
                                w_toppt=W[:, wc.index("w_toppt")], label=f["label"][:][m],
@@ -46,13 +50,54 @@ def load(outdir, sel):
     return rows
 
 
+def ratio(R, lev, chn, cut=None):
+    """(data, MC, data / MC, its data-statistics error) at `lev` in channel chn, pT > 300, rows passing cut(r)."""
+    d = mc = 0.0
+    for r in R.values():
+        m = r[lev] & (r["ch"] == chn) & (r["pt"] > 300) & (cut(r) if cut else True)
+        if r["group"] == "data":
+            d += m.sum()
+        else:
+            mc += r["w"][m].sum()
+    q = d / mc if mc else float("nan")
+    return d, mc, q, q / np.sqrt(d) if d else float("nan")
+
+
+def compare(A, B, na, nb):
+    """Inclusive data / MC per channel of two builds; e / mu; by lepton abs(eta) (the pre-firing check)."""
+    print("A = %s\nB = %s" % (na, nb))
+    for lev in ("btag", "tau32"):
+        print("\n== %s, pT > 300: data / MC (data events, MC)" % lev)
+        out = {}
+        for chn, cn in ((1, "mu"), (2, "e")):
+            ra, rb = ratio(A, lev, chn), ratio(B, lev, chn)
+            out[cn] = (ra, rb)
+            print("  %-3s A %.3f +- %.3f (%d, %.0f)   B %.3f +- %.3f (%d, %.0f)" % (cn, ra[2], ra[3], ra[0], ra[1], rb[2], rb[3], rb[0], rb[1]))
+        for k, j in (("A", 0), ("B", 1)):
+            e, mu = out["e"][j], out["mu"][j]
+            print("  e / mu %s: %.3f +- %.3f" % (k, e[2] / mu[2], e[2] / mu[2] * np.hypot(e[3] / e[2], mu[3] / mu[2])))
+    print("\n== btag, pT > 300, by lepton abs(eta) (SC eta for e): data / MC, A | B")
+    bins = [(0, 0.8), (0.8, 1.444), (1.566, 2.0), (2.0, 2.5)]
+    for chn, cn in ((1, "mu"), (2, "e")):
+        cells = []
+        for lo, hi in bins:
+            cut = (lambda lo, hi: lambda r: (r["lep_aeta"] >= lo) & (r["lep_aeta"] < hi))(lo, hi)
+            ra, rb = ratio(A, "btag", chn, cut), ratio(B, "btag", chn, cut)
+            cells.append("%g-%g: %.3f | %.3f" % (lo, hi, ra[2], rb[2]))
+        print("  %-3s %s" % (cn, "   ".join(cells)))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("outdir")
     ap.add_argument("--sel", default="iso30_met20")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--compare", default=None, help="another SF-inputs directory: inclusive data / MC side by side")
     a = ap.parse_args(argv)
     R = load(a.outdir, a.sel)
+    if a.compare:
+        return compare(R, load(a.compare, a.sel), a.outdir, a.compare)
     res = []
     for lev in ("btag", "tau32"):
         print("\n== %s & %s, probe in 20 < mSD < 500 (data: events; MC: sum of weights, %s)" % (

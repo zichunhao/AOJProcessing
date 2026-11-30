@@ -59,7 +59,9 @@ def load(outdir, sel):
             jk = f["jet_kinematics"][:][m]
             g = smp.SAMPLES[label]["group"]
             r = dict(group=g, w=f["weight"][:][m].astype(np.float64), tau32_stage=fl[m, sc.index("tau32")],
-                     channel=T[:, tc.index("channel")], probe_pt=jk[:, 0], probe_msd=jk[:, 3],
+                     channel=T[:, tc.index("channel")],
+                     probe_pt=(f["jer"][:, f["jer"].attrs["columns"].split(",").index("pt_nom")][m] if "jer" in f else jk[:, 0]),
+                     probe_msd=jk[:, 3],
                      pn_tvsqcd=f["jet_tagging"][:, 9][m])
             for k in ("npv_good", "lep_pt", "lep_eta", "met_pt", "tau32"):
                 r[k] = T[:, tc.index(k)]

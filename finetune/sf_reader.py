@@ -11,7 +11,8 @@
 
 Each batch holds the rows of one sample (no shuffling: evaluation only) that pass every flag in `sel` (columns of
 the `sel` dataset: an, an_anyak8, iso30, iso30_met20, skim_iso, dphi, btag, tau32), with
-  PFCands, mask, label (1 merged top, 0 other MC, -1 data), weight (nominal), channel (1 mu, 2 e), pt, eta, msd,
+  PFCands, mask, label (1 merged top, 0 other MC, -1 data), weight (nominal), channel (1 mu, 2 e), pt (the probe pT
+  of the selection: in JER-smeared builds the smeared nominal pT of the MC, data unchanged), pt_unsmeared, eta, msd,
   category (truth: 0 other, 1 b+q, 2 W, 3 t; -1 data), sample (the label), row (index in <label>.h5)
 and, on request (`extra`), any dataset of the file ("weights", "ttbar_tag", "jet_tagging", "ak4", ...).
 Rows are read in blocks of `block` consecutive rows, so a selective `sel` reads only what it needs.
@@ -63,6 +64,7 @@ class SFSet(object):
             with h5py.File(self.files[label], "r") as f:
                 tc = f["ttbar_tag"].attrs["columns"].split(",")
                 ch_col = tc.index("channel")
+                jer_pt = f["jer"].attrs["columns"].split(",").index("pt_nom") if "jer" in f else None
                 buf = []
                 for b0 in range(0, len(m), block):
                     r = rows[(rows >= b0) & (rows < b0 + block)]
@@ -71,8 +73,10 @@ class SFSet(object):
                     sl = slice(b0, min(b0 + block, len(m)))
                     loc = r - b0
                     jk = f["jet_kinematics"][sl][loc]
+                    # pt: the probe pT the selection used (JER builds: the smeared nominal pT of the MC, `jer` pt_nom)
+                    pt = f["jer"][sl][loc][:, jer_pt] if jer_pt is not None else jk[:, 0]
                     d = dict(PFCands=f["PFCands"][sl][loc], label=f["label"][sl][loc], weight=f["weight"][sl][loc],
-                             channel=f["ttbar_tag"][sl][loc][:, ch_col].astype(np.int8), pt=jk[:, 0], eta=jk[:, 1],
+                             channel=f["ttbar_tag"][sl][loc][:, ch_col].astype(np.int8), pt=pt, pt_unsmeared=jk[:, 0], eta=jk[:, 1],
                              msd=jk[:, 3], row=r,
                              category=(f["truth"][sl][loc][:, 0].astype(np.int8) if "truth" in f
                                        else np.full(len(r), -1, np.int8)))
