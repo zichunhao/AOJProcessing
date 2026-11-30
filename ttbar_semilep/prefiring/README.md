@@ -73,7 +73,17 @@ apply them to MC only. `Up` = more pre-firing (a lower weight).
    chunk ran on another machine (the check reports them as `jet_tagging differs`: look at the size, as above).
 6. Merge: after the coordinator's agreement, fast-forward `ttbar-semilep` to this branch and push.
 
-## JER smearing plan (UAF, `make_sf_inputs.py` at the rebuild; MC only)
+## JER smearing (UAF, `make_sf_inputs.py --jer on`, the default; MC only)
+Implemented as planned below. `--jer off` gives the unsmeared build (format 3 needs it). Outputs with smearing:
+`sel` = the nominal (every flag includes the smeared AOJ cut; btag / tau32 from the smeared AK4 jets),
+`sel_jer_up` / `sel_jer_down`, `jer` (pt_nom / up / down, c_nom / up / down, matched, msd_jms_up / down,
+msd_jmr_up), weights `sf_btag_jer_up` / `_down`. Tests: `finetune/tests/test_sf_jer.py` (one N per jet shared by
+nom / up / down; standard normal and reproducible; the hybrid formula and its match criteria; the floor; `--jer off`
+equal to a pre-JER build of the same samples; on the 2016 smoke chunk the matched probes' pT / pT_gen width grows by
+1.093, the JER SF). `check_sf_inputs.py` re-derives the factors, the smeared pT and the b-tag / tau32 flags of each
+variation on random rows with scalar code.
+
+### The plan
 - Corrections (`/cvmfs/cms.cern.ch/rsync/cms-nanoAOD/jsonpog-integration/POG/JME/2016postVFP_UL/`):
   `jet_jerc.json.gz` `Summer20UL16_JRV3_MC_PtResolution_AK4PFchs` (JetEta, JetPt, Rho) and
   `Summer20UL16_JRV3_MC_ScaleFactor_AK4PFchs` (JetEta, nom / up / down) for the AK4 jets; `fatJet_jerc.json.gz`

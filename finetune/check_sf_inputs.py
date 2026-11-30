@@ -48,6 +48,43 @@ def my_flags(d, stages):
                 tau32=d["stage"] >= stages.index("tau32"))
 
 
+def my_flags_row_dphi(t):
+    """dphi stage of one row (the cut-flow stage, as my_flags)."""
+    return t["stage"] >= ms.ts.CUTFLOW.index("dphi")
+
+
+def scalar_jer(C, kind, pt, eta, phi, rho, gpt, geta, gphi, N):
+    """JER factors {nom, up, down} and the match of ONE jet, written out independently of make_sf_inputs (JME hybrid)."""
+    sigma = C["jer_res_" + kind].evaluate(float(eta), float(pt), float(rho))
+    dphi = (phi - gphi + np.pi) % (2 * np.pi) - np.pi
+    m = bool(np.isfinite(gpt) and np.hypot(eta - geta, dphi) < ms.JER[kind][2] and abs(pt - gpt) < 3 * sigma * pt)
+    out = {}
+    for v in ("nom", "up", "down"):
+        s = C["jer_sf_" + kind].evaluate(float(eta), v)
+        c = 1 + (s - 1) * (pt - gpt) / pt if m else 1 + N * sigma * np.sqrt(max(s * s - 1, 0))
+        out[v] = max(c, 0.01 / pt)
+    return out, m
+
+
+def btag_weight_row(C, jets, pts, eff, E):
+    """Method-1a weight of one row: jets (10, k) with pT replaced by `pts`; and the number of tagged candidates."""
+    bw, ntag = 1.0, 0
+    for j, pt in zip(jets, pts):
+        eta, sc_b, hf, drp, drl = j[1], j[3], j[4], j[5], j[6]
+        if not (pt > 40 and abs(eta) < 2.4 and drp > 1.5 and drl > 0.5):
+            continue
+        hf = int(hf) if hf in (4, 5) else 0
+        cb = C["b_bc"] if hf else C["b_light"]
+        sfj = cb.evaluate("central", "M", hf, float(abs(eta)), float(pt))
+        ip = min(max(np.digitize(pt, E["pt_edges"]) - 1, 0), len(E["pt_edges"]) - 2)
+        ie = min(max(np.digitize(abs(eta), E["abseta_edges"]) - 1, 0), len(E["abseta_edges"]) - 2)
+        e = eff[[5, 4, 0].index(hf), ip, ie]
+        tagged = sc_b > ms.BTAG_WP
+        ntag += tagged
+        bw *= sfj if tagged else max(1 - sfj * e, 0.0) / (1 - e)
+    return bw, ntag
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("outdir")
@@ -89,6 +126,12 @@ def main(argv=None):
             wc = f["weights"].attrs["columns"].split(",") if n else ms.W_COLS
             tcols = f["ttbar_tag"].attrs["columns"].split(",") if n else None
             sumw_attr = float(f.attrs["sum_genweight"]) if mc else None
+            jer = str(f.attrs.get("jer", "off")) == "on"
+            if n and jer:
+                D["jer"] = f["jer"][:]
+                D["sel_jer_up"], D["sel_jer_down"] = f["sel_jer_up"][:], f["sel_jer_down"][:]
+                jcols = f["jer"].attrs["columns"].split(",")
+        jer_mc = jer and mc
         # recount from the inputs, flags recomputed
         cnt, gw_sum, flag_bad, an_ok_here = 0, 0.0, 0, True
         want_src = []
@@ -102,7 +145,14 @@ def main(argv=None):
                 stages = g["cutflow"].attrs["stages"].split(",")
                 F = my_flags(d, stages)
                 jk = g["jet_kinematics"][:]
-                k = (mf.in_sel(jk, sel) & (jk[:, 0] > 300.) & np.isin(d["channel"], s["channels"])
+                if jer_mc:                                     # the smeared probe pT (make_sf_inputs' vectorised code;
+                    cv, _ = ms.probe_jer(d, jk, g["event_info"][:])   # random rows are re-derived by scalar_jer)
+                    ptv = dict((v, jk[:, 0] * cv[v]) for v in ("nom", "up", "down"))
+                else:
+                    ptv = dict((v, jk[:, 0].astype(np.float64)) for v in ("nom", "up", "down"))
+                win = (jk[:, 3] > sel["msd"][0]) & (jk[:, 3] < sel["msd"][1])
+                aoj = dict((v, win & (ptv[v] > 300.) & (ptv[v] < sel["pt_max"])) for v in ptv)
+                k = ((aoj["nom"] | aoj["up"] | aoj["down"]) & np.isin(d["channel"], s["channels"])
                      & (d["stage"] >= stages.index("one_probe"))
                      & (F["an_anyak8"] | F["skim_iso"]))
                 rows = np.flatnonzero(k)
@@ -112,11 +162,16 @@ def main(argv=None):
                     gw_sum += float(g["gen_weight"][:][rows].astype(np.float64).sum())
                 if n:
                     m = D["source"][:, 0] == i
-                    got = D["sel"][m]
-                    exp = np.stack([F[x][D["source"][m, 1]] for x in sc], axis=1).astype(np.int8)
-                    flag_bad += int((got != exp).any(axis=1).sum())
+                    rr = D["source"][m, 1]
+                    # with smearing, btag / tau32 come from the smeared AK4 jets: checked on the random rows below
+                    cols_cmp = [x for x in sc if not (jer_mc and x in ("btag", "tau32"))]
+                    for name, v in (("sel", "nom"),) + ((("sel_jer_up", "up"), ("sel_jer_down", "down")) if jer else ()):
+                        got = D[name][m][:, [sc.index(x) for x in cols_cmp]]
+                        exp = np.stack([F[x][rr] & aoj[v][rr] for x in cols_cmp], axis=1).astype(np.int8)
+                        flag_bad += int((got != exp).any(axis=1).sum())
         want_src = np.concatenate(want_src) if want_src else np.zeros((0, 2), np.int64)
-        old = sorted(glob.glob(os.path.join(a.an_dir, "tt_%s_sub*.h5" % label))) if mc and a.an_dir != "none" else []
+        # the 'an' production is unsmeared: compared without JER smearing only
+        old = sorted(glob.glob(os.path.join(a.an_dir, "tt_%s_sub*.h5" % label))) if mc and a.an_dir != "none" and not jer else []
         if old and n:
             # the 'an' production used other chunk sizes (2 files per job for most samples): compare whole samples
             ev_an = set()
@@ -143,7 +198,9 @@ def main(argv=None):
         check(same_rows, "%-22s %7d rows = the %d recounted from %d inputs, same rows in order" % (label, n, cnt, len(files)))
         if not n:
             continue
-        check(flag_bad == 0, "%-22s selection flags = recomputed (%d rows differ)" % (label, flag_bad))
+        check(flag_bad == 0, "%-22s selection flags = recomputed%s (%d rows differ)" % (
+            label, " (sel and sel_jer_up / down; btag, tau32 on the random rows)" if jer_mc else
+            (" (sel_jer_* = sel)" if jer else ""), flag_bad))
         wn = D["weights"][:, wc.index("w_norm")].astype(np.float64)
         prod = np.prod([D["weights"][:, wc.index(x)].astype(np.float64) for x in ms.NOMINAL_PRODUCT], axis=0)
         check(np.allclose(D["weight"], prod, rtol=1e-5, atol=0), "%-22s weight = %s" % (label, " x ".join(ms.NOMINAL_PRODUCT)))
@@ -165,7 +222,7 @@ def main(argv=None):
         check(all(not (fl[:, sc_i[x]] & ~fl[:, sc_i[y]]).any() for x, y in nest), "%-22s flags nest" % label)
         # random rows: datasets equal to the input, SFs recomputed
         pick = np.sort(rng.choice(n, min(a.rows, n), replace=False))
-        good = sf_good = 0
+        good = sf_good = jer_good = 0
         with h5py.File(os.path.join(a.outdir, label + ".h5"), "r") as fo:
             for r in pick:
                 fi, row = D["source"][r]
@@ -194,25 +251,48 @@ def main(argv=None):
                         exp.update(sf_lep_id=C["el"].evaluate("2016postVFP", "sf", "wp80iso", t["lep_sc_eta"], t["lep_pt"]),
                                    sf_lep_iso=1.0, sf_trig=st,
                                    sf_lep_reco=C["el"].evaluate("2016postVFP", "sf", "RecoAbove20", t["lep_sc_eta"], t["lep_pt"]))
-                    bw = 1.0
-                    for j in fo["ak4"][r]:
-                        pt, eta, sc_b, hf, drp, drl = j[0], j[1], j[3], j[4], j[5], j[6]
-                        if not (pt > 40 and abs(eta) < 2.4 and drp > 1.5 and drl > 0.5):
-                            continue
-                        hf = int(hf) if hf in (4, 5) else 0
-                        cb = C["b_bc"] if hf else C["b_light"]
-                        sfj = cb.evaluate("central", "M", hf, float(abs(eta)), float(pt))
-                        ip = min(max(np.digitize(pt, E["pt_edges"]) - 1, 0), len(E["pt_edges"]) - 2)
-                        ie = min(max(np.digitize(abs(eta), E["abseta_edges"]) - 1, 0), len(E["abseta_edges"]) - 2)
-                        e = eff[[5, 4, 0].index(hf), ip, ie]
-                        bw *= sfj if sc_b > ms.BTAG_WP else max(1 - sfj * e, 0.0) / (1 - e)
-                    exp["sf_btag"] = bw
+                    jets = fo["ak4"][r].astype(np.float64)
+                    pts = dict((v, jets[:, 0].copy()) for v in ("nom", "up", "down"))
+                    if jer_mc:
+                        ac = fo["ak4"].attrs["columns"].split(",")
+                        ev1 = fo["event_info"][r:r + 1]
+                        for slot, j in enumerate(jets, start=1):
+                            if not np.isfinite(j[0]):
+                                continue
+                            N = ms.jer_normal(ev1, [slot])[0, 0]
+                            cj, _ = scalar_jer(C, "ak4", j[0], j[1], j[2], t["rho"], j[ac.index("gen_pt")],
+                                               j[ac.index("gen_eta")], j[ac.index("gen_phi")], N)
+                            for v in pts:
+                                pts[v][slot - 1] = j[0] * cj[v]
+                        # the probe: factors, match, pT; and the b-tag / tau32 flags of each variation
+                        jk1 = fo["jet_kinematics"][r].astype(np.float64)
+                        jr = dict(zip(jcols, D["jer"][r].astype(np.float64)))
+                        cp, mp = scalar_jer(C, "ak8", jk1[0], jk1[1], jk1[2], t["rho"], t["probe_gen_pt"], t["probe_gen_eta"],
+                                            t["probe_gen_phi"], ms.jer_normal(ev1, [0])[0, 0])
+                        jer_ok = (mp == bool(jr["matched"]) and all(abs(jr["c_" + v] - cp[v]) <= 1e-5 * cp[v] for v in cp)
+                                  and all(abs(jr["pt_" + v] - jk1[0] * cp[v]) <= 1e-5 * jk1[0] * cp[v] for v in cp))
+                        for name, v in (("sel", "nom"), ("sel_jer_up", "up"), ("sel_jer_down", "down")):
+                            aoj_v = 300 < jk1[0] * cp[v] < sel["pt_max"] and sel["msd"][0] < jk1[3] < sel["msd"][1]
+                            b = bool(aoj_v and my_flags_row_dphi(t) and btag_weight_row(C, jets, pts[v], eff, E)[1] >= 1)
+                            jer_ok &= int(D[name][r, sc.index("btag")]) == int(b)
+                            jer_ok &= int(D[name][r, sc.index("tau32")]) == int(b and t["tau32"] < ms.CUTS["tau32_max"])
+                        jer_good += jer_ok
+                        for v, col in (("up", "sf_btag_jer_up"), ("down", "sf_btag_jer_down")):
+                            exp[col] = btag_weight_row(C, jets, pts[v], eff, E)[0]
+                    exp["sf_btag"] = btag_weight_row(C, jets, pts["nom"], eff, E)[0]
                     if "sf_l1pf" in w:
                         x = t.get("l1pf_nom", np.nan)
                         exp["sf_l1pf"] = x if np.isfinite(x) else 1.0
                     sf_good += all(abs(w[k] - v) <= 1e-5 * max(1.0, abs(v)) for k, v in exp.items())
         check(good == len(pick), "%-22s %d of %d random rows equal to their input row (PFCands rebuilt)" % (label, good, len(pick)))
         check(sf_good == len(pick), "%-22s %d of %d random rows: pileup, lepton, trigger, b-tag and pre-firing weights recomputed" % (label, sf_good, len(pick)))
+        if jer_mc:
+            check(jer_good == len(pick), "%-22s %d of %d random rows: JER factors, match, smeared pT, b-tag / tau32 flags of nom / up / "
+                  "down re-derived (scalar)" % (label, jer_good, len(pick)))
+        elif jer:
+            ok = (np.array_equal(D["sel_jer_up"], D["sel"]) and np.array_equal(D["sel_jer_down"], D["sel"])
+                  and (D["jer"][:, jcols.index("c_nom")] == 1).all())
+            check(ok, "%-22s data: no smearing (sel_jer_* = sel, c = 1)" % label)
     for era in ("2016G", "2016H"):
         mu, el = ev_pd.get("SingleMuon_" + era), ev_pd.get("SingleElectron_" + era)
         if mu is not None and el is not None:

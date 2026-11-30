@@ -48,9 +48,22 @@ x sf_l1pf.
                jets in ttbar + single top (btag_eff.json); _bc_up / _bc_down / _light_up / _light_down vary the SFs
   sf_l1pf      L1 pre-firing weight of the NanoAOD (ttbar_tag l1pf_nom; _up / _down = l1pf_up / l1pf_dn: up = more
                pre-firing), from format-4 inputs (ttbar_maker v4); 1 for format-3 inputs, which do not have it
+  sf_btag_jer_up / _down   (--jer on) the b-tag weight with the AK4 jets smeared JER up / down
   w_toppt      ttbar (TTToSemiLeptonic, TTTo2L2Nu) only, not in `weight`: sqrt(SF(t) SF(tbar)) with the TOP PAG
                data/POWHEG+Pythia8 SF(pT) = exp(0.0615 - 0.0005 pT), pT clamped at 500 GeV; w_toppt_nnlo the
                NNLO/POWHEG+Pythia8 one, 0.103 exp(-0.0118 pT) - 0.000134 pT + 0.973. Not normalised.
+JER smearing (--jer on, the default; MC only, format-4 inputs; ttbar_semilep/prefiring/README.md): the probe (AK8
+PUPPI) and the AK4 jets (CHS) by the JME hybrid method with Summer20UL16_JRV3 (jer_factors); one normal number per
+jet from a hash of (run, lumi, event, slot), shared by nom / up / down. With it:
+  - the AOJ cut pT > 300 and the window act on the smeared probe pT (skim250 MC is stored from 250 GeV); a row is
+    stored when the nominal or a JER-varied pT passes; `sel` is the nominal (all flags include the smeared AOJ cut;
+    btag and tau32 from the smeared AK4 jets), `sel_jer_up` / `sel_jer_down` the same under JER up / down
+  - the b-tag efficiency maps and weights use the smeared AK4 pT
+  - `jer` (N, 10): pt_nom / up / down (smeared probe pT), c_nom / up / down, matched (probe gen-matched in the
+    hybrid sense), msd_jms_up / down (x 1.01 / 0.99), msd_jmr_up (msd_gen + 1.1 (msd - msd_gen); unmatched: an
+    extra 4.6 % Gaussian); the soft-drop mass itself is not smeared (no POG 2016 UL JMS / JMR)
+  - data: no smearing (`jer` = the unsmeared values, sel_jer_* = sel)
+--jer off: no smearing and none of these datasets: the format-3 build of 20261120, unchanged.
 """
 import argparse
 import csv
@@ -91,6 +104,14 @@ FLAVOURS = [5, 4, 0]
 EFF_MIN_JETS = 30
 TOPPT_SAMPLES = ("TTToSemiLeptonic", "TTTo2L2Nu")
 AK4 = dict((c, i) for i, c in enumerate(ts.AK4_COLUMNS))
+# JER smearing (MC, format-4 inputs): JME JRV3 resolution and scale factors; R/2 of the gen-jet match
+JER = {"ak4": ("JME/2016postVFP_UL/jet_jerc.json.gz", "AK4PFchs", 0.2),
+       "ak8": ("JME/2016postVFP_UL/fatJet_jerc.json.gz", "AK8PFPuppi", 0.4)}
+JER_VARS = ("nom", "up", "down")
+JER_COLS = ["pt_nom", "pt_up", "pt_down", "c_nom", "c_up", "c_down", "matched", "msd_jms_up", "msd_jms_down",
+            "msd_jmr_up"]
+W_JER = ["sf_btag_jer_up", "sf_btag_jer_down"]
+JMS_VAR, JMR_VAR, MSD_REL_RES = 0.01, 0.10, 0.10   # soft-drop mass: scale +-1 %, resolution +10 % (no POG 2016 UL)
 
 _CORR = {}
 
@@ -107,6 +128,10 @@ def corr():
                      mu_trig=mu["NUM_IsoMu24_or_IsoTkMu24_DEN_CutBasedIdTight_and_PFIsoTight"],
                      el=el["UL-Electron-ID-SF"], b_bc=bt["deepJet_comb"], b_light=bt["deepJet_incl"],
                      pu=pu["Collisions16_UltraLegacy_goldenJSON"])
+        for k, (fn, jt, _) in JER.items():
+            cs = correctionlib.CorrectionSet.from_file(POG + fn)
+            _CORR["jer_res_" + k] = cs["Summer20UL16_JRV3_MC_PtResolution_" + jt]
+            _CORR["jer_sf_" + k] = cs["Summer20UL16_JRV3_MC_ScaleFactor_" + jt]
     return _CORR
 
 
@@ -125,19 +150,88 @@ def flags(d, stages):
     return np.stack([cr[:, 0], cr[:, 1], cr[:, 2], cr[:, 3], skim_iso, cr[:, 5], cr[:, 6], cr[:, 7]], axis=1).astype(np.int8)
 
 
-def kept_rows(f, label, S):
-    """Rows to store, the tag columns and the flags of one input."""
+def jer_normal(ev, slots):
+    """(N, len(slots)) standard normals from a hash of (run, lumi, event, jet slot): one number per jet, shared by
+    the JER nom / up / down and the same in every build (slot 0 = the probe, 1..10 = the AK4 jets)."""
+    with np.errstate(over="ignore"):
+        k = mf.splitmix(mf.evkey(ev) ^ mf.splitmix(ev[:, 0].astype(np.uint64)))[:, None]
+        h = mf.splitmix(k ^ ((np.asarray(slots, np.uint64)[None, :] + np.uint64(1)) * np.uint64(0xA24BAED4963EE407)))
+        u1 = 1.0 - mf.to01(mf.splitmix(h ^ np.uint64(0x5DEECE66D)))          # (0, 1]
+        u2 = mf.to01(mf.splitmix(h ^ np.uint64(0xB)))
+    return np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2)
+
+
+def jer_factors(kind, pt, eta, phi, rho, gpt, geta, gphi, normal):
+    """JER factors {nom, up, down} (shaped like pt; 1 where pt is not finite) and the match flag, JME hybrid method:
+    a gen jet within dR < R/2 and |pT - pT_gen| < 3 sigma pT scales, c = 1 + (s - 1) (pT - pT_gen) / pT; otherwise
+    c = 1 + N sigma sqrt(max(s^2 - 1, 0)), N = `normal`; c pT >= 0.01 GeV. sigma = PtResolution(eta, pT, rho),
+    s = ScaleFactor(eta, var)."""
+    C = corr()
+    out = dict((v, np.ones(pt.shape)) for v in JER_VARS)
+    matched = np.zeros(pt.shape, bool)
+    ok = np.isfinite(pt) & (pt > 0)
+    if not ok.any():
+        return out, matched
+    p, e = pt[ok].astype(np.float64), eta[ok].astype(np.float64)
+    r = np.broadcast_to(rho, pt.shape)[ok].astype(np.float64)
+    sigma = C["jer_res_" + kind].evaluate(e, p, r)
+    gp = gpt[ok].astype(np.float64)
+    with np.errstate(invalid="ignore"):
+        m = (np.isfinite(gp) & (ts.delta_r(e, phi[ok].astype(np.float64), geta[ok], gphi[ok]) < JER[kind][2])
+             & (np.abs(p - gp) < 3 * sigma * p))
+    nn = np.broadcast_to(normal, pt.shape)[ok]
+    for v in JER_VARS:
+        sv = C["jer_sf_" + kind].evaluate(e, v)
+        c = np.where(m, 1 + (sv - 1) * (p - np.where(m, gp, 0)) / p, 1 + nn * sigma * np.sqrt(np.maximum(sv * sv - 1, 0)))
+        out[v][ok] = np.maximum(c, 0.01 / p)
+    matched[ok] = m
+    return out, matched
+
+
+def probe_jer(d, jk, ev):
+    """JER factors and match flag of the probe (AK8 PUPPI, slot 0) for every row."""
+    return jer_factors("ak8", jk[:, 0].astype(np.float64), jk[:, 1].astype(np.float64), jk[:, 2].astype(np.float64),
+                       d["rho"], d["probe_gen_pt"], d["probe_gen_eta"], d["probe_gen_phi"], jer_normal(ev, [0])[:, 0])
+
+
+def ak4_jer(ak4, rho, ev, cols):
+    """{nom, up, down}: copies of ak4 (n, 10, k) with the pT smeared (AK4 CHS, slots 1..10)."""
+    A = dict((c, i) for i, c in enumerate(cols))
+    c, _ = jer_factors("ak4", ak4[..., A["pt"]].astype(np.float64), ak4[..., A["eta"]].astype(np.float64),
+                       ak4[..., A["phi"]].astype(np.float64), np.asarray(rho)[:, None], ak4[..., A["gen_pt"]],
+                       ak4[..., A["gen_eta"]], ak4[..., A["gen_phi"]], jer_normal(ev, np.arange(1, ak4.shape[1] + 1)))
+    out = {}
+    for v in JER_VARS:
+        x = ak4.copy()
+        x[..., A["pt"]] = (ak4[..., A["pt"]] * c[v]).astype(ak4.dtype)
+        out[v] = x
+    return out
+
+
+def kept_rows(f, label, S, jer=False):
+    """Rows to store, the tag columns, the flags, the jet kinematics, and per JER variation the AOJ cut (pT > 300 and
+    the window on the smeared pT; without JER smearing all three = the unsmeared cut), the probe pT and the JER info."""
     s = smp.SAMPLES[label]
     stages = f["cutflow"].attrs["stages"].split(",")
     d, T = tag_dict(f)
     fl = flags(d, stages)
     jk = f["jet_kinematics"][:]
-    # pT > 300: the AOJ-jet cut, applied here for skim250 inputs (MC stored from 250 GeV for JER smearing; a no-op for
-    # skim inputs)
-    keep = (mf.in_sel(jk, S) & (jk[:, 0] > AOJ_PT) & np.isin(d["channel"], s["channels"])
-            & (d["stage"] >= stages.index("one_probe"))
+    base = (np.isin(d["channel"], s["channels"]) & (d["stage"] >= stages.index("one_probe"))
             & ((fl[:, SEL_COLS.index("an_anyak8")] > 0) | (fl[:, SEL_COLS.index("skim_iso")] > 0)))
-    return np.flatnonzero(keep), d, T, fl, jk
+    msd_ok = (jk[:, 3] > S["msd"][0]) & (jk[:, 3] < S["msd"][1])
+    J = None
+    if jer and smp.is_mc(label):
+        ev = f["event_info"][:]
+        c8, m8 = probe_jer(d, jk, ev)
+        J = dict(c=c8, matched=m8, ev=ev)
+        ptv = dict((v, jk[:, 0] * c8[v]) for v in JER_VARS)
+    else:
+        ptv = dict((v, jk[:, 0].astype(np.float64)) for v in JER_VARS)
+    # pT > 300: the AOJ-jet cut, applied here (skim250 MC is stored from 250 GeV so that it acts on the smeared pT;
+    # a no-op for skim inputs without smearing)
+    aoj = dict((v, msd_ok & (ptv[v] > AOJ_PT) & (ptv[v] < S["pt_max"])) for v in JER_VARS)
+    keep = base & (aoj["nom"] | aoj["up"] | aoj["down"])
+    return np.flatnonzero(keep), d, T, fl, jk, aoj, ptv, J
 
 
 def btag_jets(ak4):
@@ -154,18 +248,21 @@ def btag_jets(ak4):
 
 def eff_hist(args):
     """b-tag efficiency histograms (numerator, denominator per flavour) of one ttbar / single-top input."""
-    path, label, S, norm = args
+    path, label, S, norm, jer = args
     num = np.zeros((len(FLAVOURS), len(EFF_PT) - 1, len(EFF_ETA) - 1))
     den, cnt = np.zeros_like(num), np.zeros_like(num)
     with h5py.File(path, "r") as f:
         if f["event_info"].shape[0] == 0:
             return num, den, cnt
-        rows, d, T, fl, jk = kept_rows(f, label, S)
-        rows = rows[fl[rows, SEL_COLS.index(NOMINAL)] > 0]
+        rows, d, T, fl, jk, aoj, ptv, J = kept_rows(f, label, S, jer)
+        rows = rows[(fl[rows, SEL_COLS.index(NOMINAL)] > 0) & aoj["nom"][rows]]
         if not len(rows):
             return num, den, cnt
         ak4 = f["ak4"][:][rows]
+        akcols = me.cols_of(f["ak4"])
         w = f["gen_weight"][:][rows].astype(np.float64) * norm
+    if J is not None:                                 # the maps on the smeared AK4 pT
+        ak4 = ak4_jer(ak4, d["rho"][rows], J["ev"][rows], akcols)["nom"]
     ok, pt, aeta, flav, tagged = btag_jets(ak4)
     ww = np.broadcast_to(w[:, None], ok.shape)
     for i, fv in enumerate(FLAVOURS):
@@ -251,42 +348,57 @@ def toppt(truth, cols):
 
 
 def read_file(args):
-    """The stored probes of one input, converted, with flags and weights."""
-    idx, path, label, S, norm, eff, el_trig = args
+    """The stored probes of one input, converted, with flags and weights (and with JER: the smeared variations)."""
+    idx, path, label, S, norm, eff, el_trig, jer = args
     mc = smp.is_mc(label)
-    st = dict(rows=0, kept=0, nb_mismatch=0, nb_checked=0, l1pf_rows=0)
+    st = dict(rows=0, kept=0, nb_mismatch=0, nb_checked=0, l1pf_rows=0, jer_rows=0, jer_matched=0)
     with h5py.File(path, "r") as f:
         n = f["event_info"].shape[0]
         st["rows"] = n
-        empty = n == 0
-        rows, d, T, fl, jk_all = (np.zeros(0, np.int64), None, None, None, None) if empty else kept_rows(f, label, S)
+        if n == 0:
+            return idx, None, st
+        rows, d, T, fl, jk_all, aoj, ptv, J = kept_rows(f, label, S, jer)
         k = len(rows)
         st["kept"] = k
-        if k:
-            pf = []
-            for b0 in range(0, n, mf.BLOCK):
-                r = rows[(rows >= b0) & (rows < b0 + mf.BLOCK)]
-                if len(r):
-                    pf.append(f["PFCands"][b0:min(b0 + mf.BLOCK, n)][r - b0])
-            pf = np.concatenate(pf)
-            jk = jk_all[rows]
-            ak4 = f["ak4"][:][rows]
-            truth = f["truth"][:][rows] if mc else None
-            gw = f["gen_weight"][:][rows].astype(np.float64) if mc else None
-            out = dict(PFCands=mf.skim_pf(pf, jk), jet_kinematics=jk, jet_tagging=f["jet_tagging"][:][rows],
-                       event_info=f["event_info"][:][rows], ttbar_tag=T[rows], ak4=ak4)
-            if mc:
-                out["truth"] = truth
-            tcols = me.cols_of(f["truth"]) if mc else None
-        else:
-            out = None
-    if not k:
-        return idx, None, st
+        if not k:
+            return idx, None, st
+        pf = []
+        for b0 in range(0, n, mf.BLOCK):
+            r = rows[(rows >= b0) & (rows < b0 + mf.BLOCK)]
+            if len(r):
+                pf.append(f["PFCands"][b0:min(b0 + mf.BLOCK, n)][r - b0])
+        pf = np.concatenate(pf)
+        jk = jk_all[rows]
+        ak4 = f["ak4"][:][rows]
+        akcols = me.cols_of(f["ak4"])
+        truth = f["truth"][:][rows] if mc else None
+        gw = f["gen_weight"][:][rows].astype(np.float64) if mc else None
+        out = dict(PFCands=mf.skim_pf(pf, jk), jet_kinematics=jk, jet_tagging=f["jet_tagging"][:][rows],
+                   event_info=f["event_info"][:][rows], ttbar_tag=T[rows], ak4=ak4)
+        if mc:
+            out["truth"] = truth
+        tcols = me.cols_of(f["truth"]) if mc else None
     dk = dict((c, v[rows]) for c, v in d.items())
-    W = dict((c, np.ones(k)) for c in W_COLS)
-    bw, n_tag = btag_weights(ak4, eff)
     st["nb_checked"] = k
-    st["nb_mismatch"] = int((n_tag != dk["n_b"]).sum())
+    st["nb_mismatch"] = int((btag_jets(ak4)[4].sum(axis=1) != dk["n_b"]).sum())     # unsmeared jets vs the maker
+    ak4v = ak4_jer(ak4, dk["rho"], J["ev"][rows], akcols) if J is not None else dict((v, ak4) for v in JER_VARS)
+    # flags per JER variation: the AOJ cut on the (smeared) probe pT; with smearing, the b-tag and tau32 stages from
+    # the smeared AK4 jets (dphi and the lepton / trigger / MET flags do not depend on it)
+    flr = fl[rows]
+    dphi = flr[:, SEL_COLS.index("dphi")] > 0
+    with np.errstate(invalid="ignore"):
+        tau_ok = dk["tau32"] < CUTS["tau32_max"]
+    sels = {}
+    for v in JER_VARS:
+        x = flr.copy()
+        if J is not None:
+            b = dphi & (btag_jets(ak4v[v])[4].sum(axis=1) >= 1)
+            x[:, SEL_COLS.index("btag")] = b
+            x[:, SEL_COLS.index("tau32")] = b & tau_ok
+        sels[v] = (x * aoj[v][rows][:, None]).astype(np.int8)
+    wcols = W_COLS + (W_JER if jer else [])
+    W = dict((c, np.ones(k)) for c in wcols)
+    bw, _ = btag_weights(ak4v["nom"], eff)
     if mc:
         W["w_norm"] = gw * norm
         C = corr()
@@ -295,6 +407,9 @@ def read_file(args):
             W["sf_pu" + suf] = C["pu"].evaluate(npu, v)
         W.update(lepton_sfs(dk, el_trig))
         W.update(bw)
+        if J is not None:
+            W["sf_btag_jer_up"] = btag_weights(ak4v["up"], eff)[0]["sf_btag"]
+            W["sf_btag_jer_down"] = btag_weights(ak4v["down"], eff)[0]["sf_btag"]
         if "l1pf_nom" in dk:                              # format >= 4
             for wcol, tcol in L1PF:
                 W[wcol] = np.where(np.isfinite(dk[tcol]), dk[tcol], 1.0)
@@ -305,10 +420,29 @@ def read_file(args):
     else:
         out["label"] = np.full(k, -1, np.int8)
     nominal = np.prod([W[c] for c in NOMINAL_PRODUCT], axis=0)
-    out["sel"] = fl[rows]
-    out["weights"] = np.stack([W[c] for c in W_COLS], axis=1).astype(np.float32)
+    out["sel"] = sels["nom"]
+    out["weights"] = np.stack([W[c] for c in wcols], axis=1).astype(np.float32)
     out["weight"] = nominal.astype(np.float32)
     out["source"] = np.stack([np.full(k, idx), rows], axis=1).astype(np.int32)
+    if jer:
+        msd = jk[:, 3].astype(np.float64)
+        jx = dict(("pt_" + v, ptv[v][rows]) for v in JER_VARS)
+        jx.update(msd_jms_up=msd * (1 + JMS_VAR), msd_jms_down=msd * (1 - JMS_VAR), msd_jmr_up=msd.copy())
+        jx.update(("c_" + v, np.ones(k)) for v in JER_VARS)
+        jx["matched"] = np.zeros(k)
+        if J is not None:
+            jx.update(("c_" + v, J["c"][v][rows]) for v in JER_VARS)
+            jx["matched"] = J["matched"][rows].astype(np.float64)
+            g = dk["probe_gen_msd"]
+            n2 = jer_normal(J["ev"][rows], [99])[:, 0]
+            with np.errstate(invalid="ignore"):
+                jmr = np.where(np.isfinite(g), g + (1 + JMR_VAR) * (msd - np.nan_to_num(g)),
+                               msd * (1 + n2 * MSD_REL_RES * np.sqrt((1 + JMR_VAR) ** 2 - 1)))
+            jx["msd_jmr_up"] = np.maximum(jmr, 0.0)
+            st["jer_rows"] = k
+            st["jer_matched"] = int(J["matched"][rows].sum())
+        out["jer"] = np.stack([jx[c] for c in JER_COLS], axis=1).astype(np.float32)
+        out["sel_jer_up"], out["sel_jer_down"] = sels["up"], sels["down"]
     return idx, out, st
 
 
@@ -357,6 +491,8 @@ def main(argv=None):
     ap.add_argument("--msd-range", type=float, nargs=2, default=[20., 500.])
     ap.add_argument("--pt-max", type=float, default=2500.)
     ap.add_argument("--labels", nargs="*", default=None, help="only these samples (tests; data needed for L)")
+    ap.add_argument("--jer", choices=["on", "off"], default="on",
+                    help="JER smearing of the MC jets (needs format-4 MC: rho and gen-jet matches); off = unsmeared")
     ap.add_argument("--workers", type=int, default=32)
     a = ap.parse_args(argv)
     S = dict(pt_max=a.pt_max, msd=tuple(a.msd_range))
@@ -385,6 +521,11 @@ def main(argv=None):
     formats = dict((l, sorted(set(info[p]["format"] for p in files[l]))) for l in want)
     if any(len(v) > 1 for v in formats.values()):
         sys.exit("a sample with inputs of several formats: %s" % dict((l, v) for l, v in formats.items() if len(v) > 1))
+    jer = a.jer == "on"
+    old = [l for l in want if smp.is_mc(l) and formats[l][0] < 4]
+    if jer and old:
+        sys.exit("--jer on needs format-4 MC (rho, gen-jet matches); format 3: %s. Use --jer off" % ", ".join(old))
+    wcols = W_COLS + (W_JER if jer else [])
     lumis = dict((e, set()) for e in me.ERA_RUNS)
     per_pd = {}
     for l in want:
@@ -407,7 +548,7 @@ def main(argv=None):
     # b-tag efficiencies from ttbar + single top (nominal selection, all stored stages)
     eff_labels = [l for l in want if smp.SAMPLES[l]["group"] in ("ttbar", "single_top")]
     with Pool(a.workers) as pool:
-        H = pool.map(eff_hist, [(p, l, S, norm[l]) for l in eff_labels for p in files[l]], chunksize=4)
+        H = pool.map(eff_hist, [(p, l, S, norm[l], jer) for l in eff_labels for p in files[l]], chunksize=4)
     num, den, cnt = (sum(h[i] for h in H) for i in range(3))
     with np.errstate(invalid="ignore", divide="ignore"):
         eff = num / den
@@ -428,7 +569,7 @@ def main(argv=None):
     if a.el_trig_sf:
         el_trig = json.load(open(a.el_trig_sf))
         json.dump(el_trig, open(os.path.join(a.outdir, "el_trig_sf.json"), "w"), indent=1)
-    summary = dict(src=a.src, data_src=a.data_src or a.src, selection=S, nominal=NOMINAL, el_trig_sf=bool(el_trig), sel_columns=SEL_COLS, weight_columns=W_COLS,
+    summary = dict(src=a.src, data_src=a.data_src or a.src, selection=S, nominal=NOMINAL, el_trig_sf=bool(el_trig), jer=a.jer, sel_columns=SEL_COLS, weight_columns=wcols,
                    nominal_weight=NOMINAL_PRODUCT, lumi=L, lumi_fb=lumi_fb, skim_cuts=cuts0, samples={})
     for l in want:
         s = smp.SAMPLES[l]
@@ -436,16 +577,18 @@ def main(argv=None):
                      src=src[l], files=json.dumps([os.path.basename(p) for p in files[l]]), selection=json.dumps(S),
                      input_format=formats[l][0],
                      nominal=NOMINAL, nominal_weight=",".join(NOMINAL_PRODUCT), lumi_fb=lumi_fb,
-                     skim_cuts=json.dumps(cuts0), btag_wp=BTAG_WP)
+                     skim_cuts=json.dumps(cuts0), btag_wp=BTAG_WP, jer=a.jer)
         if smp.is_mc(l):
             attrs.update(xsec_pb=s["xsec_pb"], xsec_ref=s["xsec_ref"], sum_genweight=sumw[l])
-        cols = dict(ttbar_tag=info[files[l][0]]["tag"], ak4=info[files[l][0]]["ak4"], sel=SEL_COLS, weights=W_COLS,
+        cols = dict(ttbar_tag=info[files[l][0]]["tag"], ak4=info[files[l][0]]["ak4"], sel=SEL_COLS, weights=wcols,
                     source=["file", "row"])
+        if jer:
+            cols.update(jer=JER_COLS, sel_jer_up=SEL_COLS, sel_jer_down=SEL_COLS)
         if smp.is_mc(l):
             cols["truth"] = info[files[l][0]]["truth"]
         w = LabelWriter(a.outdir, l, 1 << 62, attrs, cols=cols)
-        tasks = [(i, p, l, S, norm[l], eff, el_trig) for i, p in enumerate(files[l])]
-        tot = dict(rows=0, kept=0, nb_mismatch=0, nb_checked=0, l1pf_rows=0)
+        tasks = [(i, p, l, S, norm[l], eff, el_trig, jer) for i, p in enumerate(files[l])]
+        tot = dict(rows=0, kept=0, nb_mismatch=0, nb_checked=0, l1pf_rows=0, jer_rows=0, jer_matched=0)
         with Pool(a.workers) as pool:
             for idx, out, st in pool.imap(read_file, tasks, chunksize=1):
                 for kk in tot:
@@ -461,9 +604,10 @@ def main(argv=None):
         summary["samples"][l] = dict(group=s["group"], src=src[l], input_format=formats[l][0], files=len(files[l]), **tot)
         if smp.is_mc(l):
             summary["samples"][l].update(xsec_pb=s["xsec_pb"], sum_genweight=sumw[l])
-        print("  %-22s %4d inputs, %8d rows -> %7d stored; b-tag jets vs n_b: %d of %d differ; L1 pre-firing weight in %d (%.0f s)" % (
-            l, len(files[l]), tot["rows"], tot["kept"], tot["nb_mismatch"], tot["nb_checked"], tot["l1pf_rows"],
-            time.time() - t0), flush=True)
+        print("  %-22s %4d inputs, %8d rows -> %7d stored; b-tag jets vs n_b: %d of %d differ; L1 pre-firing weight in %d;"
+              " JER smeared %d (probe gen-matched %d) (%.0f s)" % (
+                  l, len(files[l]), tot["rows"], tot["kept"], tot["nb_mismatch"], tot["nb_checked"], tot["l1pf_rows"],
+                  tot["jer_rows"], tot["jer_matched"], time.time() - t0), flush=True)
     summary["seconds"] = time.time() - t0
     json.dump(summary, open(os.path.join(a.outdir, "summary.json"), "w"), indent=1)
     print("done (%.0f s)" % (time.time() - t0))
