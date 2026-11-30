@@ -75,7 +75,8 @@ TRIG_BITS = ["HLT_IsoMu24", "HLT_IsoTkMu24", "HLT_Mu50", "HLT_TkMu50", "HLT_Ele2
              "HLT_Ele32_WPTight_Gsf", "HLT_Ele115_CaloIdVT_GsfTrkIdT", "HLT_Photon175"]
 # AK4 jets stored per event (output "ak4", shape (n, N_AK4, len(AK4_COLUMNS))) for b-tag event weights; the b-tag
 # SFs cover pT > 20, |eta| < 2.5 (UL16 DeepJet)
-AK4_COLUMNS = ["pt", "eta", "phi", "btagDeepFlavB", "hadronFlavour", "dr_probe", "dr_lep"]
+AK4_COLUMNS = ["pt", "eta", "phi", "btagDeepFlavB", "hadronFlavour", "dr_probe", "dr_lep",
+               "gen_pt", "gen_eta", "gen_phi"]          # v4: matched GenJet (Jet_genJetIdx), for JER smearing
 N_AK4, AK4_MIN_PT, AK4_MAX_ABS_ETA = 10, 20.0, 2.5
 
 DEFAULT_CUTS = {                 # == PRESETS["an"]
@@ -126,6 +127,9 @@ PRESETS = {
     "skim": dict(DEFAULT_CUTS, trigger_set="skim", lep_mode="skim", lep_min_pt=30.0, mu_max_reliso=1.0,
                  el_id="mvaFall17V2noIso_WP80", el_max_reliso=1.0, met_min=20.0, max_n_ak8=99, probe_min_dr_lep=0.8),
 }
+# "skim" with probes from 250 GeV (the MC for JER smearing offline: the AOJ-jet cut pT > 300 is then applied to the
+# smeared pT, so jets just below 300 GeV must be stored); everything else as "skim"
+PRESETS["skim250"] = dict(PRESETS["skim"], fj_min_pt=250.0)
 AN_EL_ID = DEFAULT_CUTS["el_id"]          # the "an" electron ID (lep_id_iso, an_channel)
 LEP_MODES = ("an", "skim")
 
@@ -277,7 +281,9 @@ def probe_candidates(fj, c):
     aoj_jet = aoj.aoj_jet_mask(fj["pt"], fj["eta"], fj["jetId"], min_pt=c["fj_min_pt"],
                                max_abs_eta=c["fj_max_abs_eta"], jet_id_value=c["fj_jet_id"])
     counted = (fj["pt"] > c["fj_count_min_pt"]) & (np.abs(fj["eta"]) < c["fj_max_abs_eta"])
-    probe = aoj_jet & counted
+    # a probe is an AOJ jet; with fj_min_pt below fj_count_min_pt (skim250) the AOJ-jet threshold alone sets it, while
+    # n_ak8 keeps counting above fj_count_min_pt (every other preset: unchanged, aoj_jet & counted)
+    probe = aoj_jet if c["fj_min_pt"] < c["fj_count_min_pt"] else aoj_jet & counted
     if c["fj_min_msd"] > 0:
         probe = probe & (fj["msoftdrop"] > c["fj_min_msd"])
     return aoj_jet, counted, probe
@@ -402,7 +408,10 @@ def select(ev, era=DEFAULT_ERA, cuts=None, trigger="lepton", lumimask=None):
         with np.errstate(invalid="ignore"):
             cand = cand & (delta_r(fj["eta"], fj["phi"], lep["eta"][fe], lep["phi"][fe]) > c["probe_min_dr_lep"])
     ip = fj.first(cand)
-    probe_ok = (out["n_ak8"] >= 1) & (out["n_ak8"] <= c["max_n_ak8"]) & (ip >= 0)
+    # n_ak8 >= 1 (the probe is counted) holds by construction, except with skim250, whose probe may be below the count
+    # threshold
+    probe_ok = (((out["n_ak8"] >= 1) | (c["fj_min_pt"] < c["fj_count_min_pt"])) & (out["n_ak8"] <= c["max_n_ak8"])
+                & (ip >= 0))
     ip = np.where(probe_ok, ip, fj.first(counted))         # otherwise: the leading counted jet, for bookkeeping
     other = np.abs(fj["eta"]) < c["fj_max_abs_eta"]        # leading other AK8 jet (any pt): offline veto scans
     other[ip[ip >= 0]] = False
@@ -485,6 +494,7 @@ def extra_outputs(ev, out, c, wp, lep, is_mu, is_el, imu, iel, ip):
     out["npv_good"] = _scalar(ev, "PV_npvsGood", n)
     out["pu_ntrueint"] = _scalar(ev, "Pileup_nTrueInt", n)
     out["puppimet_pt"], out["puppimet_phi"] = _scalar(ev, "PuppiMET_pt", n), _scalar(ev, "PuppiMET_phi", n)
+    out["rho"] = _scalar(ev, "fixedGridRhoFastjetAll", n)              # v4: JER resolution input
     # v4: L1 pre-firing event weights of the NanoAOD (1 - prefiring probability; it computes them for data too:
     # apply them to MC only; NaN where the input lacks the branch)
     for v in L1PF_VARIANTS:
@@ -565,8 +575,53 @@ def extra_outputs(ev, out, c, wp, lep, is_mu, is_el, imu, iel, ip):
         cols = {"pt": jet["pt"][g], "eta": jet["eta"][g], "phi": jet["phi"][g],
                 "btagDeepFlavB": jet["btagDeepFlavB"][g], "hadronFlavour": _col(jet, "hadronFlavour")[g],
                 "dr_probe": delta_r(jet["eta"][g], jet["phi"][g], p_eta[e], p_phi[e]), "dr_lep": dr_l[g]}
+        gglob = np.full(len(g), -1, np.int64)                 # v4: the matched GenJet (Jet_genJetIdx), MC
+        if "GenJet" in ev and "genJetIdx" in jet:
+            gj4 = ev["GenJet"]
+            loc = jet["genJetIdx"][g].astype(np.int64)
+            okg = (loc >= 0) & (loc < gj4.counts[e])
+            gglob[okg] = gj4.offsets[e[okg]] + loc[okg]
+            cols.update(("gen_" + c, gj4.take(c, gglob)) for c in ("pt", "eta", "phi"))
+        else:
+            cols.update(("gen_" + c, np.full(len(g), np.nan)) for c in ("pt", "eta", "phi"))
         ak4[e, rank] = np.stack([np.asarray(cols[c], np.float64) for c in AK4_COLUMNS], axis=1)
     out["ak4"] = ak4
+
+    # v4: the probe's GenJetAK8 (FatJet_genJetAK8Idx) and its groomed gen mass (the SubGenJetAK8 whose nearest
+    # GenJetAK8, within dR < 0.8, is that gen jet, summed), for JER / JMR smearing; NaN without a match, and in data
+    for k in ("probe_gen_pt", "probe_gen_eta", "probe_gen_phi", "probe_gen_mass", "probe_gen_msd"):
+        out[k] = np.full(n, np.nan)
+    if "GenJetAK8" in ev and "genJetAK8Idx" in fj:
+        gj8 = ev["GenJetAK8"]
+        loc = _at(fj["genJetAK8Idx"].astype(np.float64), ip)
+        ok = np.isfinite(loc) & (loc >= 0)
+        ok[ok] &= loc[ok] < gj8.counts[ok]
+        gg = np.full(n, -1, np.int64)
+        gg[ok] = gj8.offsets[np.flatnonzero(ok)] + loc[ok].astype(np.int64)
+        for k, col in (("probe_gen_pt", "pt"), ("probe_gen_eta", "eta"), ("probe_gen_phi", "phi"),
+                       ("probe_gen_mass", "mass")):
+            out[k] = gj8.take(col, gg)
+        if "SubGenJetAK8" in ev and len(ev["SubGenJetAK8"].evt):
+            sg = ev["SubGenJetAK8"]
+            se = sg.evt
+            spt, seta, sphi, sm = (sg[c].astype(np.float64) for c in ("pt", "eta", "phi", "mass"))
+            # each subjet belongs to its nearest GenJetAK8 (dR < 0.8): sum those of the probe's gen jet
+            best_dr, best = np.full(len(se), np.inf), np.full(len(se), -1, np.int64)
+            for j in range(int(gj8.counts.max()) if gj8.n else 0):
+                has_j = j < gj8.counts[se]
+                gj_row = gj8.offsets[se[has_j]] + j
+                d = np.full(len(se), np.inf)
+                d[has_j] = delta_r(seta[has_j], sphi[has_j], gj8["eta"][gj_row], gj8["phi"][gj_row])
+                closer = d < best_dr
+                best_dr[closer], best[closer] = d[closer], j
+            near = ok[se] & (best_dr < 0.8) & (best == np.where(ok, loc, -1).astype(np.int64)[se])
+            px, py, pz = spt * np.cos(sphi), spt * np.sin(sphi), spt * np.sinh(seta)
+            en = np.sqrt(px * px + py * py + pz * pz + sm * sm)
+            sx, sy, sz, st = (np.bincount(se[near], weights=v[near], minlength=n) for v in (px, py, pz, en))
+            nsub = np.bincount(se[near], minlength=n)
+            with np.errstate(invalid="ignore"):
+                out["probe_gen_msd"] = np.where(ok & (nsub > 0), np.sqrt(np.maximum(st * st - sx * sx - sy * sy - sz * sz, 0)),
+                                                np.nan)
 
     # probe: ungroomed mass, N3, DeepAK8 top scores, the larger subjet DeepCSV score
     for k, col in (("probe_mass", "mass"), ("probe_n3b1", "n3b1"), ("probe_deepTag_TvsQCD", "deepTag_TvsQCD"),
@@ -705,13 +760,16 @@ def gen_truth(gen, probe_eta, probe_phi, dr=TRUTH_DR):
 # read when present (NaN otherwise): only the skim cuts on Electron_pfRelIso03_all; the rest are v3 bookkeeping
 OPTIONAL_COLUMNS = {"Electron": ["pfRelIso03_all", "dxy", "dz", "miniPFRelIso_all", "jetIdx"],
                     "Muon": ["dxy", "dz", "miniPFRelIso_all", "jetIdx"],
-                    "Jet": ["hadronFlavour", "rawFactor"],
-                    "FatJet": ["mass", "n3b1", "deepTag_TvsQCD", "deepTagMD_TvsQCD", "subJetIdx1", "subJetIdx2"],
+                    "Jet": ["hadronFlavour", "rawFactor", "genJetIdx"],
+                    "FatJet": ["mass", "n3b1", "deepTag_TvsQCD", "deepTagMD_TvsQCD", "subJetIdx1", "subJetIdx2",
+                               "genJetAK8Idx"],
                     "SubJet": ["btagDeepB"],
                     "GenPart": ["statusFlags"]}
-OPTIONAL_COLLECTIONS = ["GenPart", "SubJet"]           # absent collection: warn and go on
+OPTIONAL_COLLECTIONS = ["GenPart", "SubJet", "GenJet", "GenJetAK8", "SubGenJetAK8"]   # absent: warn and go on
+GEN_JET_COLLECTIONS = {"GenJet": ["pt", "eta", "phi"], "GenJetAK8": ["pt", "eta", "phi", "mass"],
+                       "SubGenJetAK8": ["pt", "eta", "phi", "mass"]}          # v4, MC: JER smearing inputs
 OPTIONAL_SCALARS = (["PV_npvsGood", "Pileup_nTrueInt", "PuppiMET_pt", "PuppiMET_phi"] + TRIG_BITS
-                    + ["L1PreFiringWeight_" + v for v in L1PF_VARIANTS])
+                    + ["L1PreFiringWeight_" + v for v in L1PF_VARIANTS] + ["fixedGridRhoFastjetAll"])
 
 
 def branches(era=DEFAULT_ERA, cuts=None, is_mc=False):
@@ -733,6 +791,7 @@ def branches(era=DEFAULT_ERA, cuts=None, is_mc=False):
     }
     if is_mc:
         colls["GenPart"] = ["pt", "eta", "phi", "pdgId", "genPartIdxMother"]
+        colls.update((k, list(v)) for k, v in GEN_JET_COLLECTIONS.items())
     for name, cols in OPTIONAL_COLUMNS.items():
         if name in colls:
             colls[name] += [x for x in cols if x not in colls[name]]

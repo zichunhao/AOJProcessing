@@ -102,7 +102,8 @@ def main(argv=None):
                 stages = g["cutflow"].attrs["stages"].split(",")
                 F = my_flags(d, stages)
                 jk = g["jet_kinematics"][:]
-                k = (mf.in_sel(jk, sel) & np.isin(d["channel"], s["channels"]) & (d["stage"] >= stages.index("one_probe"))
+                k = (mf.in_sel(jk, sel) & (jk[:, 0] > 300.) & np.isin(d["channel"], s["channels"])
+                     & (d["stage"] >= stages.index("one_probe"))
                      & (F["an_anyak8"] | F["skim_iso"]))
                 rows = np.flatnonzero(k)
                 cnt += len(rows)

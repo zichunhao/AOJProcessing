@@ -790,6 +790,39 @@ def test_real_mc_prefiring_weights():
     print("    l1pf_nom: mean %.4f, min %.3f over %d events" % (np.mean(s["l1pf_nom"]), np.min(s["l1pf_nom"]), len(s["l1pf_nom"])))
 
 
+def test_real_mc_jer_inputs():
+    """v4: rho, the probe's GenJetAK8 match (+ groomed gen mass) and the AK4 GenJet matches equal the NanoAOD."""
+    heavy()
+    need(MC)
+    import uproot
+    t = uproot.open(MC)["Events"]
+    if "FatJet_genJetAK8Idx" not in t.keys() or "nGenJetAK8" not in t.keys():
+        raise Skip("no GenJetAK8 matching in the MC file")
+    n_max = 5000
+    ev, s = read_selection(MC, MC_ERA, n_max)
+    raw = t.arrays(["fixedGridRhoFastjetAll"], entry_stop=n_max, library="np")
+    assert np.array_equal(s["rho"], raw["fixedGridRhoFastjetAll"].astype(np.float64))
+    has = np.isfinite(s["probe_pt"])
+    m = has & np.isfinite(s["probe_gen_pt"])
+    assert m.sum() > 0.9 * has.sum(), (m.sum(), has.sum())          # nearly every probe has a gen jet
+    a = t.arrays(["FatJet_genJetAK8Idx", "GenJetAK8_pt", "GenJetAK8_mass"], entry_stop=n_max, library="ak")
+    import awkward as ak
+    for i in np.flatnonzero(m)[:200]:
+        gi = int(a["FatJet_genJetAK8Idx"][i][int(s["probe_idx"][i])])
+        assert abs(float(a["GenJetAK8_pt"][i][gi]) - s["probe_gen_pt"][i]) < 1e-3 * s["probe_gen_pt"][i]
+        assert abs(float(a["GenJetAK8_mass"][i][gi]) - s["probe_gen_mass"][i]) < 1e-3 * max(1.0, s["probe_gen_mass"][i])
+    ok_msd = m & np.isfinite(s["probe_gen_msd"])
+    # groomed <= ungroomed, up to the NanoAOD mass precision (~0.1 %)
+    assert ok_msd.sum() > 0.9 * m.sum() and (s["probe_gen_msd"][ok_msd] <= 1.003 * s["probe_gen_mass"][ok_msd] + 0.05).all()
+    c = dict((k, i) for i, k in enumerate(ts.AK4_COLUMNS))
+    jets = np.isfinite(s["ak4"][..., c["pt"]])
+    matched = jets & np.isfinite(s["ak4"][..., c["gen_pt"]])
+    assert matched.sum() > 0.8 * jets.sum(), (matched.sum(), jets.sum())
+    r = s["ak4"][..., c["pt"]][matched] / s["ak4"][..., c["gen_pt"]][matched]
+    print("    rho mean %.1f; probes with a gen jet %d of %d (groomed gen mass %d); AK4 matched %d of %d, median pT/gen %.3f" % (
+        np.mean(s["rho"]), m.sum(), has.sum(), ok_msd.sum(), matched.sum(), jets.sum(), np.median(r)))
+
+
 def test_real_pfnano_pfcands_like_h5maker():
     """pf_rows on the AOJ PFNano data file == H5_maker's construction (independent loop) for every AOJ jet."""
     heavy()

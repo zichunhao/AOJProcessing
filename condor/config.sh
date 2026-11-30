@@ -30,9 +30,9 @@ esac
 # the default outputs.
 case "${AOJ_TTBAR_PRESET:-}" in
   ""|an) TTBAR_PRESET="" ;;
-  an160|paper|skim) TTBAR_PRESET="$AOJ_TTBAR_PRESET"
+  an160|paper|skim|skim250) TTBAR_PRESET="$AOJ_TTBAR_PRESET"
     [ -n "${AOJ_TTBAR:-}" ] || { echo "config.sh: AOJ_TTBAR_PRESET needs AOJ_TTBAR=also|only" >&2; return 1 2>/dev/null || exit 1; } ;;
-  *) echo "config.sh: AOJ_TTBAR_PRESET='${AOJ_TTBAR_PRESET}' (expected unset, an, an160, paper or skim)" >&2
+  *) echo "config.sh: AOJ_TTBAR_PRESET='${AOJ_TTBAR_PRESET}' (expected unset, an, an160, paper, skim or skim250)" >&2
      return 1 2>/dev/null || exit 1 ;;
 esac
 # AOJ_TTBAR_SUBDIR: the store directory of that stage (default ttbar/, ttbar_<preset>/), e.g. sf_samples_<date>_<tag>
@@ -120,7 +120,8 @@ AOJ_TTBAR="${AOJ_TTBAR:-}"
 TTBAR_TARBALL="${AOJ_TTBAR_TARBALL:-ttbar_semilep_v4.tar.gz}"   # v1 = afd845f (no "skim" preset); v2 = 077e0ef
                                                                 # (made ttbar_skim/); v3: format_version 3, pre-filter, data
                                                                 # (made sf_samples_20261026_skim/); v4: format_version 4,
-                                                                # + L1 pre-firing weights (ttbar_semilep/prefiring/README.md)
+                                                                # + L1 pre-firing weights and JER inputs, preset skim250
+                                                                # (ttbar_semilep/prefiring/README.md)
 
 export SITE CMSSW_VERSION SCRAM_ARCH EL7_IMAGE FILES_PER_JOB NTHREADS \
        REQUEST_MEMORY REQUEST_DISK SALVAGE_PARALLEL \

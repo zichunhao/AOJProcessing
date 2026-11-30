@@ -55,7 +55,10 @@ TAG_COLUMNS = ["channel", "stage", "lep_pdgId", "lep_pt", "lep_eta", "lep_phi", 
                "lep_dz", "lep_miniiso", "lep_jet_dr", "lep_jet_ptrel", "n_jet", "ht", "n_b_all", "b_hflav",
                "probe_mass", "probe_n3b1", "probe_deepTag_TvsQCD", "probe_deepTagMD_TvsQCD", "probe_sj_btag",
                # appended in v4: L1 pre-firing weights of the NanoAOD (apply to MC only)
-               "l1pf_nom", "l1pf_up", "l1pf_dn", "l1pf_ecal_nom", "l1pf_muon_nom"]
+               "l1pf_nom", "l1pf_up", "l1pf_dn", "l1pf_ecal_nom", "l1pf_muon_nom",
+               # appended in v4: JER smearing inputs (MC; NaN in data): the event rho, the probe's matched GenJetAK8
+               # and its groomed gen mass (ak4 gains gen_pt / gen_eta / gen_phi)
+               "rho", "probe_gen_pt", "probe_gen_eta", "probe_gen_phi", "probe_gen_mass", "probe_gen_msd"]
 TRUTH_COLUMNS = ["category", "had_top_pt", "had_top_dr", "n_had_W", "n_lep_W", "lep_flav",
                  "gen_top_pt", "gen_antitop_pt"]       # v3: last-copy t / tbar pT
 FORMAT_VERSION = 4                                     # ttbar_tag / truth column set (attrs["format_version"])

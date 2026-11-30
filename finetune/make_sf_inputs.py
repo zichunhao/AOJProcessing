@@ -6,7 +6,8 @@ and per-row weights (normalisation and corrections, nominal and variations).
     bash ttbar_semilep/py3env.sh finetune/make_sf_inputs.py -o OUTDIR --lumi-csv pp_2016lumibyls.csv \
         --el-trig-sf el_trig_sf.json [--src <store>/sf_samples_20261026_skim] [--data-src DIR]
 
-Inputs: ttbar_maker.py outputs (--preset skim --store one_probe, format 3 or 4, one format per sample) of the CR
+Inputs: ttbar_maker.py outputs (--preset skim or skim250, --store one_probe, format 3 or 4, one format per sample;
+the AOJ cut pT > 300 is applied here, so skim250 MC stored from 250 GeV can be JER-smeared first) of the CR
 samples of ttbar_semilep/samples.py (cr = True; data and MC), MC from --src and data from --data-src (default
 --src: e.g. a format-4 MC rerun with the format-3 data); --lumi-csv = brilcalc lumi by lumi section of the golden JSON
 (CERN Open Data record 1059, pp_2016lumibyls.csv); --el-trig-sf = the electron trigger SF of etrig_sf.py (copied to
@@ -77,6 +78,8 @@ W_COLS = ["w_norm", "sf_pu", "sf_pu_up", "sf_pu_down", "sf_lep_id", "sf_lep_id_u
           "sf_trig", "sf_trig_up", "sf_trig_down", "sf_btag", "sf_btag_bc_up", "sf_btag_bc_down",
           "sf_btag_light_up", "sf_btag_light_down", "sf_l1pf", "sf_l1pf_up", "sf_l1pf_down", "w_toppt", "w_toppt_nnlo"]
 NOMINAL_PRODUCT = ["w_norm", "sf_pu", "sf_lep_id", "sf_lep_iso", "sf_lep_reco", "sf_trig", "sf_btag", "sf_l1pf"]
+AOJ_PT = 300.0                                   # AOJ jet: pT > 300 GeV
+PRESETS_OK = ("skim", "skim250")                 # skim250 = skim with MC probes stored from 250 GeV
 L1PF = (("sf_l1pf", "l1pf_nom"), ("sf_l1pf_up", "l1pf_up"), ("sf_l1pf_down", "l1pf_dn"))
 POG = "/cvmfs/cms.cern.ch/rsync/cms-nanoAOD/jsonpog-integration/POG/"
 ERA = "2016postVFP"
@@ -129,7 +132,10 @@ def kept_rows(f, label, S):
     d, T = tag_dict(f)
     fl = flags(d, stages)
     jk = f["jet_kinematics"][:]
-    keep = (mf.in_sel(jk, S) & np.isin(d["channel"], s["channels"]) & (d["stage"] >= stages.index("one_probe"))
+    # pT > 300: the AOJ-jet cut, applied here for skim250 inputs (MC stored from 250 GeV for JER smearing; a no-op for
+    # skim inputs)
+    keep = (mf.in_sel(jk, S) & (jk[:, 0] > AOJ_PT) & np.isin(d["channel"], s["channels"])
+            & (d["stage"] >= stages.index("one_probe"))
             & ((fl[:, SEL_COLS.index("an_anyak8")] > 0) | (fl[:, SEL_COLS.index("skim_iso")] > 0)))
     return np.flatnonzero(keep), d, T, fl, jk
 
@@ -323,7 +329,8 @@ def file_info(path):
         return dict(path=path, n=int(f["event_info"].shape[0]), sum_genweight=float(f.attrs["sum_genweight"]),
                     format=int(f.attrs["format_version"]), preset=sel["preset"], store=sel["store"],
                     cuts=sel["cuts"], lumis=f["lumis"][:] if "lumis" in f else None,
-                    tag=me.cols_of(f["ttbar_tag"]), truth=me.cols_of(f["truth"]) if "truth" in f else None)
+                    tag=me.cols_of(f["ttbar_tag"]), truth=me.cols_of(f["truth"]) if "truth" in f else None,
+                    ak4=me.cols_of(f["ak4"]))
 
 
 def covered_lumi(lumi_csv, lumis_by_era):
@@ -368,10 +375,13 @@ def main(argv=None):
 
     with Pool(a.workers) as pool:
         info = dict((i["path"], i) for i in pool.map(file_info, allf, chunksize=8))
+    def cuts_but_fj(c):
+        return dict((k, v) for k, v in c.items() if k != "fj_min_pt")
     cuts0 = info[allf[0]]["cuts"]
     for i in info.values():
-        if i["preset"] != "skim" or i["store"] != "one_probe" or i["cuts"] != cuts0 or i["format"] not in (3, 4):
-            sys.exit("%s: not format 3 or 4, skim preset, one_probe, or other cuts" % i["path"])
+        if (i["preset"] not in PRESETS_OK or i["store"] != "one_probe" or cuts_but_fj(i["cuts"]) != cuts_but_fj(cuts0)
+                or i["cuts"]["fj_min_pt"] > AOJ_PT or i["format"] not in (3, 4)):
+            sys.exit("%s: not format 3 or 4, skim / skim250 preset, one_probe, or other cuts" % i["path"])
     formats = dict((l, sorted(set(info[p]["format"] for p in files[l]))) for l in want)
     if any(len(v) > 1 for v in formats.values()):
         sys.exit("a sample with inputs of several formats: %s" % dict((l, v) for l, v in formats.items() if len(v) > 1))
@@ -429,7 +439,7 @@ def main(argv=None):
                      skim_cuts=json.dumps(cuts0), btag_wp=BTAG_WP)
         if smp.is_mc(l):
             attrs.update(xsec_pb=s["xsec_pb"], xsec_ref=s["xsec_ref"], sum_genweight=sumw[l])
-        cols = dict(ttbar_tag=info[files[l][0]]["tag"], ak4=ts.AK4_COLUMNS, sel=SEL_COLS, weights=W_COLS,
+        cols = dict(ttbar_tag=info[files[l][0]]["tag"], ak4=info[files[l][0]]["ak4"], sel=SEL_COLS, weights=W_COLS,
                     source=["file", "row"])
         if smp.is_mc(l):
             cols["truth"] = info[files[l][0]]["truth"]
